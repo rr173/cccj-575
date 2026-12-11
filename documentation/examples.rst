@@ -120,6 +120,62 @@ setup-rfc2217_server-py2exe.py_
 .. _setup-rfc2217_server-py2exe.py: https://github.com/pyserial/pyserial/blob/master/examples/setup-rfc2217_server-py2exe.py
 
 
+RFC 2217 gateway with an observer seat
+======================================
+Variant of the single-port :rfc:`2217` server that keeps an independent,
+read-only observer connection. It is intended for test benches where the
+bytes a controller sends must be checked against what the instrument really
+received, at which baud rate, and why a controller connection ended.
+
+- One controller at a time. Each accepted connection gets a new session number.
+- Only the binary transport (Telnet BINARY and COM-PORT-OPTION negotiation)
+  and RFC 2217 baud rate queries/changes are supported.
+- The serial port is opened with the deployment baud rate (``-b``). A
+  controller can query the rate that is actually in effect. Disconnecting a
+  controller does not restore a default rate.
+- Downstream bytes that precede a rate change are drained at the old rate
+  before the new rate is applied; the acknowledgement reports the value that
+  actually took effect. Bytes that follow the change use the new rate,
+  independent of how the network or the serial port splits the data.
+- The observer port streams newline-delimited JSON records: ``session_open``,
+  ``tx`` (hex bytes plus the baud rate they were sent at), ``baudrate`` (query
+  or set result), ``rx`` (hex bytes from the instrument), ``session_close``
+  (reason and, for protocol errors, the byte offset and offending input
+  bytes) and ``control_notice``/``gateway_error`` diagnostics. Observers are
+  independent of the controller connection: they are not closed when it ends
+  and upstream instrument data is reported immediately.
+- A malformed baud rate subnegotiation, an illegal Telnet escape or an
+  unfinished subnegotiation at disconnect ends the control connection with a
+  matching ``session_close`` record. Valid data and commands received before
+  the error are still completed in order; the error does not change the baud
+  rate and data following the error is not sent to the serial port.
+
+::
+
+    usage: rfc2217_observer_gateway.py [-h] [-b BAUDRATE] [-p LOCALPORT]
+                                       [-o OBSERVER_PORT] [--host HOST] [-v]
+                                       SERIALPORT
+
+    RFC 2217 serial gateway with a read-only observer seat.
+
+    positional arguments:
+      SERIALPORT
+
+    options:
+      -b BAUDRATE, --baudrate BAUDRATE
+                            baud rate used when the serial port is opened
+                            (default: 9600)
+      -p LOCALPORT, --localport LOCALPORT
+                            control TCP port (default: 2217)
+      -o OBSERVER_PORT, --observer-port OBSERVER_PORT
+                            observer TCP port (default: 2218)
+
+rfc2217_observer_gateway.py_
+    Main program.
+
+.. _rfc2217_observer_gateway.py: https://github.com/pyserial/pyserial/blob/master/examples/rfc2217_observer_gateway.py
+
+
 Multi-port TCP/IP - serial bridge (RFC 2217)
 ============================================
 This example implements a TCP/IP to serial port service that works with
