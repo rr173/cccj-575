@@ -12,6 +12,16 @@ Unreleased
 - Support Python 3.10 and higher.
 - Drop support for all EOL Python versions (Python 3.9 and lower).
 
+**New Features**
+
+- Add an optional local audit library (``serial.audit``) to the RFC 2217
+  observer gateway.  With ``--audit-dir``, delivered downstream bytes and
+  their baud rates, instrument bytes, baud-rate results and control-session
+  start/end diagnostics are persisted with stable positions.  The library
+  supports immutable sealed review numbers with resumable batch reads,
+  monotonic ordinary-history trimming that preserves sealed reviews, and
+  crash-safe SQLite recovery.
+
 **Removed**
 
 - Remove support for Jython.

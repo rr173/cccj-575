@@ -153,7 +153,8 @@ received, at which baud rate, and why a controller connection ended.
 ::
 
     usage: rfc2217_observer_gateway.py [-h] [-b BAUDRATE] [-p LOCALPORT]
-                                       [-o OBSERVER_PORT] [--host HOST] [-v]
+                                       [-o OBSERVER_PORT] [--host HOST]
+                                       [--audit-dir AUDIT_DIR] [-v]
                                        SERIALPORT
 
     RFC 2217 serial gateway with a read-only observer seat.
@@ -169,9 +170,65 @@ received, at which baud rate, and why a controller connection ended.
                             control TCP port (default: 2217)
       -o OBSERVER_PORT, --observer-port OBSERVER_PORT
                             observer TCP port (default: 2218)
+      --audit-dir AUDIT_DIR
+                            optional local audit library directory
 
 rfc2217_observer_gateway.py_
     Main program.
+
+Local audit library and review handoff
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Pass ``--audit-dir DIR`` to persist the gateway's observed facts in a local
+SQLite audit library.  The real-time observer port is unchanged; the observer
+connection greeting (``observer_attached``) is not stored as a line record.
+Each durable record receives a monotonic, never-reused ``position`` and a
+``run_id`` for the gateway process start that produced it.  A downstream
+``tx`` record retains the baud rate that was in effect for the accepted
+bytes, and each ``session_close`` retains the existing reason, offset and
+diagnostic fields.
+
+List confirmed ordinary records with the command-line library::
+
+    python -m serial.audit --dir DIR list --limit 100 --json
+    python -m serial.audit --dir DIR list --after 123 --limit 100
+
+Seal the closed interval between two valid positions and obtain a review
+number::
+
+    python -m serial.audit --dir DIR seal --start 120 --end 188 \
+        --note 'night shift handoff' --json
+
+A review is an immutable copy of that interval.  Overlapping reviews are
+independent, and later line activity or ordinary-history trimming cannot
+change a sealed review.  A reviewer reads batches using only the library and
+the review number; the serial port and instrument are not involved::
+
+    python -m serial.audit --dir DIR review --id RV-... --limit 100 --json
+    python -m serial.audit --dir DIR review --id RV-... --cursor 188 \
+        --limit 100 --json
+
+The returned ``next_cursor`` is the last position read and can be passed as
+``--cursor`` on the next batch.  The Python API provides the same workflow
+through :class:`serial.audit.AuditStore` and :class:`serial.audit.ReviewReader`.
+
+Administrators can remove ordinary history at and before a confirmed
+position::
+
+    python -m serial.audit --dir DIR trim --position 188 --json
+
+The trim boundary is monotonic and committed in batches; an interrupted trim
+can be retried.  Sealed intervals remain readable by their review numbers.
+Resuming an ordinary-history cursor at or below the trimmed boundary raises
+``HistoryExpiredError`` (CLI exit status 3 and the message
+``历史已过期``); the library never silently skips those positions and does
+not continue ordinary delivery merely because the same records are available
+from a review.
+
+The audit store uses atomic SQLite commits and WAL recovery.  A process killed
+while a record or trim batch is partially written reopens with either the
+previous committed state or the complete retryable state; the audit recovery
+path never sends stored data back to the serial port.
 
 .. _rfc2217_observer_gateway.py: https://github.com/pyserial/pyserial/blob/master/examples/rfc2217_observer_gateway.py
 

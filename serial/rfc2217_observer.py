@@ -21,6 +21,14 @@ serial port:
 * why a control connection ended, including protocol errors and their byte
   position in the control input stream.
 
+With ``--audit-dir`` (or ``audit_dir=...``) the same facts are also committed
+to an optional local :mod:`serial.audit` library.  The library assigns stable
+record positions across restarts, can seal a closed position interval into an
+immutable review number, supports batched review resume, and can trim ordinary
+history through a confirmed position while preserving sealed reviews.  The
+audit path never replays history to the serial port and does not change the
+real-time observer stream.
+
 The gateway deliberately does not change the baud rate when a controller
 disconnects.  A serial port opened with the deployment baud rate keeps that
 setting until a controller changes it.
@@ -30,6 +38,7 @@ from __future__ import absolute_import
 
 import json
 import logging
+import os
 import select
 import socket
 import struct
@@ -42,6 +51,7 @@ except ImportError:  # pragma: no cover - Python 2 compatibility
     import Queue as queue
 
 import serial
+from serial.audit import AuditStore
 from serial.rfc2217 import (
     IAC, IAC_DOUBLED, SB, SE, DO, DONT, WILL, WONT,
     BINARY, ECHO, SGA, COM_PORT_OPTION,
@@ -60,8 +70,10 @@ from serial.rfc2217 import (
 
 __all__ = [
     'ObserverGateway',
+    'ObserverHub',
     'ControlSession',
     'ProtocolError',
+    'AuditStore',
     'LINE_ENDING',
 ]
 
@@ -120,17 +132,23 @@ class ObserverHub(object):
     Records are put on per-observer queues so that a slow (or stalled)
     observer can never block the serial or control paths.  A queue is only
     dropped when its observer disconnects.
+
+    When an :class:`~serial.audit.AuditStore` is supplied, every published
+    line/control record is also committed to the local audit library in
+    publication order.  The observer-attached greeting is added directly by
+    :meth:`add` and is therefore not audited.
     """
 
-    def __init__(self, logger=None):
+    def __init__(self, logger=None, audit=None):
         self.logger = logger
+        self.audit = audit
         self._lock = threading.Lock()
         self._clients = []
         self._seq = 0
         self._closed = False
 
     def publish(self, event, **fields):
-        """Publish one record to every attached observer."""
+        """Publish one record to every attached observer and the audit store."""
         with self._lock:
             self._seq += 1
             record = {'seq': self._seq, 'event': event}
@@ -139,6 +157,15 @@ class ObserverHub(object):
                 return
             line = json.dumps(record, sort_keys=True).encode('utf-8') + LINE_ENDING
             clients = list(self._clients)
+            if self.audit is not None:
+                # Persist while holding the publication lock so durable audit
+                # positions follow the same order as live observer sequence
+                # numbers, including records from the serial-read thread and
+                # the control pump thread.
+                try:
+                    self.audit.append_record(record)
+                except Exception:  # audit storage must not break live observation
+                    self.logger.exception('failed to persist observer record to audit store')
         for client in clients:
             client.put(line)
 
@@ -664,13 +691,32 @@ class ObserverGateway(object):
     """
 
     def __init__(self, serial_instance, control_port=2217, observer_port=2218,
-                 host='', logger=None):
+                 host='', logger=None, audit=None, audit_dir=None):
         self.serial = serial_instance
         self.control_port = control_port
         self.observer_port = observer_port
         self.host = host
         self.log = logger or logging.getLogger('rfc2217_observer')
-        self.observer = ObserverHub(logger=self.log)
+
+        # The audit library is optional.  A caller may pass an already opened
+        # AuditStore (the gateway then does not close it), or pass audit_dir to
+        # let the gateway own and close a store in that directory.
+        if audit is not None and audit_dir is not None:
+            raise ValueError('pass either audit or audit_dir, not both')
+        self.audit = audit
+        self._audit_owned = False
+        if self.audit is None and audit_dir is not None:
+            self.audit = AuditStore(audit_dir)
+            self._audit_owned = True
+        if self.audit is not None and hasattr(self.audit, 'start_run'):
+            self.audit.start_run(
+                serial_port=getattr(serial_instance, 'name', None)
+                or getattr(serial_instance, 'port', None),
+                baudrate=serial_instance.baudrate,
+                pid=os.getpid(),
+                hostname=None)
+
+        self.observer = ObserverHub(logger=self.log, audit=self.audit)
         self.port_settings = {
             'bytesize': serial_instance.bytesize,
             'parity': serial_instance.parity,
@@ -764,6 +810,11 @@ class ObserverGateway(object):
         for thread in self._threads:
             thread.join(timeout)
         self.observer.close()
+        if self._audit_owned and self.audit is not None:
+            try:
+                self.audit.close()
+            except Exception:
+                self.log.exception('failed to close audit store')
         try:
             self.serial.close()
         except Exception:
@@ -1064,6 +1115,11 @@ def main(argv=None):  # pragma: no cover - exercised through the example script
         '--host', default='',
         help='local address to bind (default: all interfaces)')
     parser.add_argument(
+        '--audit-dir', '--audit', '--audit-path', '--audit-db',
+        dest='audit_dir', default=os.environ.get('SERIAL_AUDIT_DIR'),
+        help='optional local audit library directory (or audit.db path); '
+             'also defaults to $SERIAL_AUDIT_DIR')
+    parser.add_argument(
         '-v', '--verbose', action='count', default=0,
         help='more diagnostic output (repeatable)')
     args = parser.parse_args(argv)
@@ -1084,11 +1140,13 @@ def main(argv=None):  # pragma: no cover - exercised through the example script
 
     gateway = ObserverGateway(
         ser, control_port=args.localport, observer_port=args.observer_port,
-        host=args.host, logger=logging.getLogger('rfc2217_observer'))
+        host=args.host, logger=logging.getLogger('rfc2217_observer'),
+        audit_dir=args.audit_dir)
     gateway.start()
     logging.info(
-        'RFC 2217 gateway on control port %s, observer port %s, %s @ %s baud',
-        gateway.control_port, gateway.observer_port, ser.name, args.baudrate)
+        'RFC 2217 gateway on control port %s, observer port %s, %s @ %s baud%s',
+        gateway.control_port, gateway.observer_port, ser.name, args.baudrate,
+        ', audit library {}'.format(args.audit_dir) if args.audit_dir else '')
     try:
         while True:
             threading.Event().wait(1)

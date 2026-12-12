@@ -14,6 +14,10 @@ records with the control session number, the bytes handed to the serial port
 and the baud rate for those bytes, baud rate results, bytes received from the
 instrument and the reason a control connection ended.
 
+Pass ``--audit-dir DIR`` to additionally keep a crash-safe local audit
+library with stable record positions, sealed review numbers and history
+trimming (see ``python -m serial.audit --help``).
+
 The serial port is opened with the baud rate given on the command line and is
 not reset when a controller disconnects.
 """
