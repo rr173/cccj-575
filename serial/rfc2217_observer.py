@@ -691,7 +691,9 @@ class ObserverGateway(object):
     """
 
     def __init__(self, serial_instance, control_port=2217, observer_port=2218,
-                 host='', logger=None, audit=None, audit_dir=None):
+                 host='', logger=None, audit=None, audit_dir=None,
+                 archive_config=None, archive_config_path=None,
+                 archive_admin_port=None, station=None):
         self.serial = serial_instance
         self.control_port = control_port
         self.observer_port = observer_port
@@ -717,6 +719,22 @@ class ObserverGateway(object):
                 hostname=None)
 
         self.observer = ObserverHub(logger=self.log, audit=self.audit)
+        self.forwarder = None
+        self._archive_admin_sock = None
+        self._archive_admin_thread = None
+        self._archive_admin_port = archive_admin_port
+        if archive_config is None and archive_config_path is not None:
+            from serial.archive import ArchiveConfig
+            archive_config = ArchiveConfig.from_file(archive_config_path)
+        if archive_config is not None:
+            if self.audit is None:
+                raise ValueError('archive forwarding requires a local audit store')
+            from serial.archive import ArchiveConfig, ArchiveForwarder
+            if not isinstance(archive_config, ArchiveConfig):
+                archive_config = ArchiveConfig(archive_config)
+            self.forwarder = ArchiveForwarder(
+                local_store=self.audit, config=archive_config,
+                station=station, logger=self.log)
         self.port_settings = {
             'bytesize': serial_instance.bytesize,
             'parity': serial_instance.parity,
@@ -762,6 +780,10 @@ class ObserverGateway(object):
             thread.daemon = True
             thread.start()
             self._threads.append(thread)
+        if self.forwarder is not None:
+            self.forwarder.start()
+        if self._archive_admin_port is not None:
+            self._start_archive_admin(self._archive_admin_port)
         return self
 
     def _make_listener(self, port):
@@ -810,6 +832,12 @@ class ObserverGateway(object):
         for thread in self._threads:
             thread.join(timeout)
         self.observer.close()
+        self._stop_archive_admin()
+        if self.forwarder is not None:
+            try:
+                self.forwarder.stop()
+            except Exception:
+                self.log.exception('failed to stop archive forwarder')
         if self._audit_owned and self.audit is not None:
             try:
                 self.audit.close()
@@ -880,6 +908,135 @@ class ObserverGateway(object):
             hello = {'baudrate': self.baudrate,
                      'session': self.current_session_id()}
             self.observer.add(sock, peer_name, hello=hello)
+
+    # - archive administration -------------------------------------------
+
+    def _start_archive_admin(self, port):
+        """Serve online ingest-configuration reload on the admin port.
+
+        The port accepts newline-delimited JSON requests:
+
+        * ``{"action": "reload", "config": {...}}`` validates and swaps the
+          archive configuration;
+        * ``{"action": "status"}`` returns forwarder state and last acks.
+
+        A reload never touches the serial port, the control sessions or the
+        local audit library.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((self.host, port))
+        sock.listen(8)
+        sock.settimeout(0.2)
+        self._archive_admin_sock = sock
+        self._archive_admin_port = sock.getsockname()[1]
+        thread = threading.Thread(
+            target=self._archive_admin_loop, name='rfc2217-archive-admin')
+        thread.daemon = True
+        thread.start()
+        self._archive_admin_thread = thread
+
+    def _stop_archive_admin(self):
+        sock = self._archive_admin_sock
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        self._archive_admin_sock = None
+
+    def _archive_admin_loop(self):
+        while self._running:
+            sock = self._archive_admin_sock
+            if sock is None:
+                break
+            try:
+                client, peer = sock.accept()
+            except socket.timeout:
+                continue
+            except (socket.error, OSError):
+                break
+            try:
+                self._handle_archive_admin(client, peer)
+            except Exception:
+                self.log.exception('archive admin request failed')
+            finally:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    def _handle_archive_admin(self, client, peer):
+        client.settimeout(5)
+        buffer = b''
+        while b'\n' not in buffer:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            buffer += chunk
+            if len(buffer) > 16 * 1024 * 1024:
+                raise ValueError('admin request too large')
+        line = buffer.split(b'\n', 1)[0]
+        request = json.loads(line.decode('utf-8')) if line.strip() else {}
+        action = request.get('action') or 'status'
+        if self.forwarder is None:
+            response = {'ok': False, 'error': 'archive forwarding is not configured'}
+        elif action == 'reload':
+            from serial.archive import ArchiveConfig, ArchiveConfigError
+            try:
+                config = request.get('config')
+                if isinstance(config, str):
+                    config = ArchiveConfig.from_file(config)
+                else:
+                    config = ArchiveConfig(config)
+                version = self.forwarder.reload(config)
+            except ArchiveConfigError as error:
+                response = {'ok': False, 'error': str(error), 'reloaded': False}
+            else:
+                response = {
+                    'ok': True,
+                    'reloaded': True,
+                    'config_version': version,
+                    'mode': self.forwarder.config.mode,
+                    'required_targets': self.forwarder.config.required_targets,
+                }
+        elif action == 'status':
+            response = {'ok': True, 'forwarder': self.forwarder.status()}
+        elif action == 'mark-handoff':
+            handoff_id = request.get('handoff_id')
+            if not handoff_id:
+                response = {'ok': False, 'error': 'handoff_id is required'}
+            else:
+                self.forwarder.handoff_id = str(handoff_id)
+                response = {'ok': True, 'handoff_id': self.forwarder.handoff_id}
+        else:
+            response = {'ok': False, 'error': 'unknown action {!r}'.format(action)}
+        client.sendall(
+            json.dumps(response, sort_keys=True).encode('utf-8') + b'\n')
+
+    def reload_archive_config(self, config):
+        """Reload the archive configuration from Python (same as admin port)."""
+        if self.forwarder is None:
+            raise ValueError('archive forwarding is not configured')
+        return self.forwarder.reload(config)
+
+    def archive_status(self):
+        """Return archive forwarding state (``None`` when not configured)."""
+        if self.forwarder is None:
+            return None
+        return self.forwarder.status()
+
+    def mark_handoff(self, handoff_id):
+        """Attribute subsequent local sends to an online hand-off.
+
+        This only labels the archive acknowledgements produced by this
+        station; it never pauses sending, changes the serial port or touches
+        the local audit library.
+        """
+        if self.forwarder is None:
+            raise ValueError('archive forwarding is not configured')
+        self.forwarder.handoff_id = handoff_id
+        return handoff_id
 
     # - session bookkeeping ---------------------------------------------
 
@@ -1120,6 +1277,16 @@ def main(argv=None):  # pragma: no cover - exercised through the example script
         help='optional local audit library directory (or audit.db path); '
              'also defaults to $SERIAL_AUDIT_DIR')
     parser.add_argument(
+        '--archive-config',
+        dest='archive_config', default=os.environ.get('SERIAL_ARCHIVE_CONFIG'),
+        help='JSON file describing central archive targets for this station')
+    parser.add_argument(
+        '--archive-admin-port', type=int, default=None,
+        help='TCP port for online archive-configuration reload and status')
+    parser.add_argument(
+        '--station', default=os.environ.get('SERIAL_STATION'),
+        help='station name used for archive records (default: from config)')
+    parser.add_argument(
         '-v', '--verbose', action='count', default=0,
         help='more diagnostic output (repeatable)')
     args = parser.parse_args(argv)
@@ -1141,7 +1308,10 @@ def main(argv=None):  # pragma: no cover - exercised through the example script
     gateway = ObserverGateway(
         ser, control_port=args.localport, observer_port=args.observer_port,
         host=args.host, logger=logging.getLogger('rfc2217_observer'),
-        audit_dir=args.audit_dir)
+        audit_dir=args.audit_dir,
+        archive_config_path=args.archive_config,
+        archive_admin_port=args.archive_admin_port,
+        station=args.station)
     gateway.start()
     logging.info(
         'RFC 2217 gateway on control port %s, observer port %s, %s @ %s baud%s',

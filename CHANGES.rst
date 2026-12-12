@@ -21,6 +21,15 @@ Unreleased
   supports immutable sealed review numbers with resumable batch reads,
   monotonic ordinary-history trimming that preserves sealed reviews, and
   crash-safe SQLite recovery.
+- Add a station-aware central archive (``serial.archive``) and online
+  hand-off.  Gateways forward their already-durable ordinary audit records to
+  one or more archives keyed by ``(station, position)``; retransmissions are
+  stored once, stations never overwrite each other, and records can be read
+  in pages per station.  A coordinator copies an old archive's ordinary
+  history into a target while both stations keep reporting, and reports when
+  the old archive can be stopped.  Gateway ingest configuration can be
+  reloaded online without pausing reports or changing hardware control or the
+  local audit library.
 
 **Removed**
 

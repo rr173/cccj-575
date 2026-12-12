@@ -154,7 +154,10 @@ received, at which baud rate, and why a controller connection ended.
 
     usage: rfc2217_observer_gateway.py [-h] [-b BAUDRATE] [-p LOCALPORT]
                                        [-o OBSERVER_PORT] [--host HOST]
-                                       [--audit-dir AUDIT_DIR] [-v]
+                                       [--audit-dir AUDIT_DIR]
+                                       [--archive-config ARCHIVE_CONFIG]
+                                       [--archive-admin-port PORT]
+                                       [--station STATION] [-v]
                                        SERIALPORT
 
     RFC 2217 serial gateway with a read-only observer seat.
@@ -172,6 +175,11 @@ received, at which baud rate, and why a controller connection ended.
                             observer TCP port (default: 2218)
       --audit-dir AUDIT_DIR
                             optional local audit library directory
+      --archive-config ARCHIVE_CONFIG
+                            JSON file describing central archive targets
+      --archive-admin-port PORT
+                            TCP port for online ingest-config reload
+      --station STATION     station name used for archived records
 
 rfc2217_observer_gateway.py_
     Main program.
@@ -229,6 +237,66 @@ The audit store uses atomic SQLite commits and WAL recovery.  A process killed
 while a record or trim batch is partially written reopens with either the
 previous committed state or the complete retryable state; the audit recovery
 path never sends stored data back to the serial port.
+
+Central archive and online hand-off
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Several gateways (test stations) can each forward the ordinary records that
+are already durable in their own local audit library to one or more central
+archives.  The archive keys every record by ``(station, position)``: the same
+local position from two stations is two different records, and a record
+resent because its acknowledgement was lost is stored exactly once, before,
+during or after a hand-off.  Hardware control and the local audit library are
+unchanged; the forwarder only reads the local library and never trims it.
+
+Station configuration (one JSON file per gateway)::
+
+    {
+      "station": "A",
+      "local_audit_dir": "/var/lib/gateway/audit",
+      "targets": [{"name": "old", "url": "http://archive-old:8710"}],
+      "handoff": {"mode": "single"},
+      "batch_size": 32,
+      "poll_interval": 0.05
+    }
+
+Start the archive endpoints and the gateways::
+
+    python -m serial.archive serve --dir /srv/archive-old --port 8710 \
+        --outbound-rate 4194304
+    python -m serial.archive serve --dir /srv/archive-target --port 8710
+    python examples/rfc2217_observer_gateway.py /dev/ttyS0 \
+        --audit-dir /var/lib/gateway/audit \
+        --archive-config /etc/gateway-archive.json \
+        --archive-admin-port 8711
+
+Pages are read per station; a cursor is that station's own position::
+
+    python -m serial.archive list --dir /srv/archive --station A --limit 100
+
+To hand a station over, start the coordinator (it copies the old archive's
+ordinary records for every station, then reports when the old archive can be
+stopped) and reload the gateways online through their admin port::
+
+    python -m serial.archive handoff --source-dir /srv/archive-old \
+        --target-dir /srv/archive-target --station A --station B \
+        --quiet-seconds 0.5 --json
+
+    printf '%s\n' '{"action": "reload", "config": {
+        "station": "A",
+        "targets": [{"name": "target", "url": "http://archive-target:8710"}],
+        "mode": "single"}}' | nc 127.0.0.1 8711
+
+A reload is validated first and swapped atomically; an invalid
+configuration is rejected and the running one is untouched.  A valid reload
+never pauses reports: batches in flight complete (with idempotent
+retransmission if an acknowledgement was lost) and subsequent batches use the
+new target set.  The coordinator reports ``ready`` only after the target
+holds the old archive's complete prefix for each station, both stations have
+obtained a *new* durable acknowledgement from the target, and the old archive
+has become quiescent.  Only then should the old archive be stopped; the target
+then serves both stations' complete history on its own.  Sealed review
+intervals are not migrated.
 
 .. _rfc2217_observer_gateway.py: https://github.com/pyserial/pyserial/blob/master/examples/rfc2217_observer_gateway.py
 
